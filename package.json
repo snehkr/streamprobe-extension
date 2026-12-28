@@ -1,7 +1,13 @@
 {
   "name": "streamprobe",
   "private": true,
-  "version": "1.0.0",
+  "version": "2.0.0",
+  "author": "Sneh Kr",
+  "homepage": "https://github.com/SnehKr/streamprobe-extension",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/SnehKr/streamprobe-extension.git"
+  },
   "type": "module",
   "scripts": {
     "dev": "vite",

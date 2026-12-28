@@ -1,13 +1,14 @@
 {
   "manifest_version": 3,
   "name": "StreamProbe",
-  "version": "1.0.0",
-  "description": "Advanced DRM and streaming media debugging platform.",
+  "version": "2.0.0",
+  "author": "Sneh Kr",
+  "homepage_url": "https://github.com/SnehKr/streamprobe-extension",
+  "description": "Professional OTT streaming media, DRM/PSSH, and license debugging platform for Chrome DevTools.",
   "permissions": [
     "storage",
     "webRequest",
-    "activeTab",
-    "declarativeNetRequest"
+    "activeTab"
   ],
   "host_permissions": [
     "<all_urls>"
@@ -19,7 +20,7 @@
   "devtools_page": "devtools.html",
   "action": {
     "default_popup": "index.html",
-    "default_title": "StreamProbe",
+    "default_title": "StreamProbe — DRM & Stream Debugger",
     "default_icon": {
       "16": "src/assets/logo.png",
       "32": "src/assets/logo.png",

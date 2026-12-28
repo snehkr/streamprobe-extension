@@ -1,409 +1,601 @@
-import React, { useState, useEffect } from 'react';
-import { Activity, ShieldAlert, Network, LayoutDashboard } from 'lucide-react';
-
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
+import {
+  LayoutDashboard,
+  Activity,
+  Shield,
+  KeyRound,
+  Network,
+  Wrench,
+  Search,
+  Pause,
+  Play,
+  Trash2,
+  Settings,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Lock,
+  Sparkles,
+  CheckCircle2,
+  XCircle,
+  ExternalLink,
+} from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { StreamAnalysisTab } from './StreamAnalysisTab.tsx';
-import { DRMAnalysisTab } from './DRMAnalysisTab.tsx';
+import logoPath from '../assets/logo.png';
+import type { AppTab, DRMSystemName, ExtensionSettings, NetworkEvent } from '../types/index.ts';
+import { DEFAULT_SETTINGS, isManifestError } from '../types/index.ts';
+import { computeDiagnostics } from '../utils/diagnostics.ts';
+import { exportAsHAR, exportAsJSON, importSessionData, triggerDownload } from '../utils/exporters.ts';
+import { generateSampleSession } from '../utils/sampleData.ts';
+import { OverviewTab } from './tabs/OverviewTab.tsx';
+import { StreamsTab } from './tabs/StreamsTab.tsx';
+import { DRMTab } from './tabs/DRMTab.tsx';
+import { LicensesTab } from './tabs/LicensesTab.tsx';
+import { NetworkTab } from './tabs/NetworkTab.tsx';
+import { ToolkitTab } from './tabs/ToolkitTab.tsx';
+import { CommandPalette } from './components/CommandPalette.tsx';
+import { ExportMenu } from './components/ExportMenu.tsx';
+import { SettingsModal } from './components/SettingsModal.tsx';
+
+const TAB_ORDER: AppTab[] = ['overview', 'streams', 'drm', 'licenses', 'network', 'toolkit'];
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState('dashboard');
-  const [networkEvents, setNetworkEvents] = useState<any[]>([]);
-  const [autoSave, setAutoSave] = useState(false);
-  
-  useEffect(() => {
-    if (typeof chrome !== 'undefined' && chrome.runtime && chrome.devtools) {
-      const port = chrome.runtime.connect({ name: "streamprobe-panel" });
-      
-      port.postMessage({
-        name: "init",
-        tabId: chrome.devtools.inspectedWindow.tabId
-      });
+  const [activeTab, setActiveTab] = useState<AppTab>('overview');
+  const [events, setEvents] = useState<NetworkEvent[]>([]);
+  const [settings, setSettings] = useState<ExtensionSettings>(DEFAULT_SETTINGS);
+  const [recording, setRecording] = useState(true);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [selectedRequestId, setSelectedRequestId] = useState<string | null>(null);
+  const [toast, setToast] = useState<{ kind: 'ok' | 'err'; msg: string } | null>(null);
 
-      port.onMessage.addListener((msg) => {
-        if (msg.type === 'network_event' || msg.type === 'network_event_update') {
-          setNetworkEvents(prev => {
-            const newEvents = [...prev];
-            const idx = newEvents.findIndex(e => e.requestId === msg.data.requestId);
-            if (idx !== -1) newEvents[idx] = msg.data;
-            else newEvents.push(msg.data);
-            return newEvents;
-          });
-        }
-      });
+  const recordingRef = useRef(recording);
+  const preserveLogRef = useRef(settings.preserveLog);
+  useEffect(() => { recordingRef.current = recording; }, [recording]);
+  useEffect(() => { preserveLogRef.current = settings.preserveLog; }, [settings.preserveLog]);
 
-      chrome.runtime.sendMessage({ type: 'get_history' }, (res) => {
-        if (res) {
-          if (res.autoSaveEnabled !== undefined) setAutoSave(res.autoSaveEnabled);
-          if (res.history) setNetworkEvents(res.history);
-        }
-      });
-
-      const navListener = () => {
-        setNetworkEvents([]);
-        chrome.runtime.sendMessage({ type: 'clear_history' });
-      };
-      chrome.devtools.network.onNavigated.addListener(navListener);
-
-      const requestFinishedListener = (request: any) => {
-        const urlLower = request.request.url.toLowerCase();
-        let urlObj;
-        try {
-          urlObj = new URL(request.request.url);
-        } catch {
-          urlObj = { pathname: urlLower };
-        }
-        
-        if (urlObj.pathname.endsWith('.m3u8') || urlObj.pathname.endsWith('.mpd')) {
-          request.getContent((content: string, _encoding: string) => {
-            if (content) {
-              chrome.runtime.sendMessage({ 
-                type: 'parse_manifest_from_devtools', 
-                url: request.request.url,
-                content: content 
-              });
-            }
-          });
-        }
-      };
-      chrome.devtools.network.onRequestFinished.addListener(requestFinishedListener);
-
-      return () => {
-        port.disconnect();
-        chrome.devtools.network.onNavigated.removeListener(navListener);
-        chrome.devtools.network.onRequestFinished.removeListener(requestFinishedListener);
-      };
-    }
+  const showToast = useCallback((msg: string, kind: 'ok' | 'err' = 'ok') => {
+    setToast({ msg, kind });
+    setTimeout(() => setToast((t) => (t?.msg === msg ? null : t)), 2800);
   }, []);
 
-  const toggleAutoSave = () => {
-    const nextVal = !autoSave;
-    setAutoSave(nextVal);
-    if (typeof chrome !== 'undefined' && chrome.runtime) {
-      chrome.runtime.sendMessage({ type: 'toggle_autosave', enabled: nextVal });
-    }
-  };
+  const updateSettings = useCallback((patch: Partial<ExtensionSettings>) => {
+    setSettings((prev) => {
+      const next = { ...prev, ...patch };
+      if (typeof chrome !== 'undefined' && chrome.runtime) {
+        chrome.runtime.sendMessage({ type: 'update_settings', settings: next });
+      }
+      return next;
+    });
+  }, []);
 
-  const activeStreamsCount = networkEvents.filter(e => e.requestType === 'hls_manifest' || e.requestType === 'dash_manifest').length;
-  const drmRequestsCount = networkEvents.filter(e => e.requestType === 'drm_request').length;
-  const segmentEvents = networkEvents.filter(e => e.requestType === 'media_segment');
-  const segmentErrorsCount = segmentEvents.filter(e => e.statusCode >= 400).length;
+  // Chrome DevTools wiring
+  useEffect(() => {
+    if (typeof chrome === 'undefined' || !chrome.runtime || !chrome.devtools) return;
 
-  return (
-    <div className="flex h-screen bg-dark-900 text-white overflow-hidden">
-      {/* Sidebar Navigation */}
-      <aside className="w-16 bg-dark-800 flex flex-col items-center py-4 border-r border-dark-700">
-        <div className="text-primary-500 mb-8 font-bold text-xl cursor-default" title="StreamProbe">SP</div>
-        
-        <nav className="flex flex-col gap-4">
-          <NavIcon 
-            icon={<LayoutDashboard size={20} />} 
-            isActive={activeTab === 'dashboard'} 
-            onClick={() => setActiveTab('dashboard')} 
-            title="Dashboard" 
-          />
-          <NavIcon 
-            icon={<Activity size={20} />} 
-            isActive={activeTab === 'streams'} 
-            onClick={() => setActiveTab('streams')} 
-            title="Stream Analysis" 
-          />
-          <NavIcon 
-            icon={<ShieldAlert size={20} />} 
-            isActive={activeTab === 'drm'} 
-            onClick={() => setActiveTab('drm')} 
-            title="DRM Analysis" 
-          />
-          <NavIcon 
-            icon={<Network size={20} />} 
-            isActive={activeTab === 'network'} 
-            onClick={() => setActiveTab('network')} 
-            title="Network" 
-          />
-        </nav>
-      </aside>
+    const tabId = chrome.devtools.inspectedWindow.tabId;
+    const port = chrome.runtime.connect({ name: 'streamprobe-panel' });
+    port.postMessage({ name: 'init', tabId });
 
-      {/* Main Content Area */}
-      <main className="flex-1 p-6 overflow-y-auto">
-        <header className="mb-6 flex justify-between items-center pb-4 border-b border-dark-800">
-          <div>
-            <h1 className="text-2xl font-bold bg-clip-text text-transparent bg-gradient-to-r from-primary-500 to-primary-600">
-              StreamProbe
-            </h1>
-            <p className="text-sm text-gray-400">Advanced OTT Debugging Platform</p>
-          </div>
-          <div className="flex items-center gap-3">
-            <div className="flex items-center gap-2 mr-2">
-              <span className="text-xs text-gray-400">Auto-Save JSON</span>
-              <button 
-                onClick={toggleAutoSave}
-                className={`w-8 h-4 rounded-full transition-colors relative ${autoSave ? 'bg-primary-500' : 'bg-dark-600'}`}
-              >
-                <span className={`absolute top-0.5 left-0.5 w-3 h-3 rounded-full bg-white transition-transform ${autoSave ? 'translate-x-4' : ''}`} />
-              </button>
-            </div>
-            <button 
-              onClick={() => {
-                setNetworkEvents([]);
-                if (typeof chrome !== 'undefined' && chrome.runtime) {
-                  chrome.runtime.sendMessage({ type: 'clear_history' });
-                }
-              }}
-              className="text-xs bg-dark-800 hover:bg-dark-700 px-3 py-1 rounded border border-dark-600 transition-colors cursor-pointer text-accent-500 hover:text-accent-400"
-            >
-              Clear
-            </button>
-            <button 
-              onClick={() => {
-                const blob = new Blob([JSON.stringify(networkEvents, null, 2)], { type: 'application/json' });
-                const url = URL.createObjectURL(blob);
-                const a = document.createElement('a');
-                a.href = url;
-                a.download = `streamprobe-export-${new Date().toISOString()}.json`;
-                a.click();
-                URL.revokeObjectURL(url);
-              }}
-              className="text-xs bg-dark-800 hover:bg-dark-700 px-3 py-1 rounded border border-dark-600 transition-colors cursor-pointer"
-            >
-              Export JSON
-            </button>
-            <span className="flex items-center gap-2 text-xs bg-dark-800 px-3 py-1 rounded-full border border-dark-700">
-              <span className="w-2 h-2 rounded-full bg-green-500 animate-pulse"></span>
-              Recording
-            </span>
-          </div>
-        </header>
-        
-        {/* Content based on tab */}
-        <div className="h-full pb-20 relative">
-          <AnimatePresence mode="wait">
-            <motion.div
-              key={activeTab}
-              initial={{ opacity: 0, y: 10 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -10 }}
-              transition={{ duration: 0.2 }}
-              className="h-full"
-            >
-              {activeTab === 'dashboard' && <DashboardTab activeStreams={activeStreamsCount} drmRequests={drmRequestsCount} events={networkEvents} segmentErrors={segmentErrorsCount} totalSegments={segmentEvents.length} />}
-              {activeTab === 'streams' && <StreamAnalysisTab events={networkEvents} />}
-              {activeTab === 'drm' && <DRMAnalysisTab events={networkEvents} />}
-              {activeTab === 'network' && <NetworkTab events={networkEvents} />}
-            </motion.div>
-          </AnimatePresence>
-        </div>
-      </main>
-    </div>
-  );
-}
+    const mergeEvent = (incoming: NetworkEvent) => {
+      if (!recordingRef.current) return;
+      setEvents((prev) => {
+        const idx = prev.findIndex((e) => e.requestId === incoming.requestId);
+        if (idx !== -1) {
+          const copy = [...prev];
+          copy[idx] = incoming;
+          return copy;
+        }
+        return [...prev, incoming];
+      });
+    };
 
-function NavIcon({ icon, isActive, onClick, title }: { icon: React.ReactNode, isActive: boolean, onClick: () => void, title: string }) {
-  return (
-    <button
-      onClick={onClick}
-      title={title}
-      className={`p-3 rounded-xl transition-all duration-200 ${
-        isActive 
-          ? 'bg-primary-500/10 text-primary-500 border border-primary-500/20 shadow-[0_0_15px_rgba(0,242,254,0.15)]' 
-          : 'text-gray-400 hover:text-white hover:bg-dark-700'
-      }`}
-    >
-      {icon}
-    </button>
-  );
-}
+    const portListener = (msg: { type?: string; data?: NetworkEvent }) => {
+      if ((msg.type === 'network_event' || msg.type === 'network_event_update') && msg.data) {
+        mergeEvent(msg.data);
+      }
+    };
+    port.onMessage.addListener(portListener);
 
-function NetworkTab({ events }: { events: any[] }) {
-  const [expandedId, setExpandedId] = useState<string | null>(null);
-  const [replayData, setReplayData] = useState<Record<string, string>>({});
+    chrome.runtime.sendMessage({ type: 'get_history', tabId }, (res) => {
+      if (res?.settings) setSettings({ ...DEFAULT_SETTINGS, ...res.settings });
+      if (Array.isArray(res?.history)) setEvents(res.history);
+    });
 
-  const handleReplay = async (evt: any) => {
-    try {
-      const headers: Record<string, string> = {};
-      if (evt.requestHeaders) {
-        evt.requestHeaders.forEach((h: any) => {
-          // Exclude unsafe headers
-          if (!['origin', 'referer', 'user-agent', 'sec-ch-ua', 'sec-fetch-mode'].includes(h.name.toLowerCase())) {
-            headers[h.name] = h.value;
-          }
+    const navListener = () => {
+      if (preserveLogRef.current) return;
+      setEvents([]);
+      setSelectedRequestId(null);
+      chrome.runtime.sendMessage({ type: 'clear_history', tabId });
+    };
+    chrome.devtools.network.onNavigated.addListener(navListener);
+
+    const reqFinishedListener = (request: chrome.devtools.network.Request) => {
+      if (!recordingRef.current) return;
+      const url = request.request.url;
+      const urlLower = url.toLowerCase();
+      let pathname = urlLower;
+      try {
+        pathname = new URL(url).pathname.toLowerCase();
+      } catch {
+        // ignore
+      }
+
+      const resMime = (request.response?.content?.mimeType || '').toLowerCase();
+      const isManifest =
+        pathname.endsWith('.m3u8') ||
+        pathname.endsWith('.m3u') ||
+        pathname.endsWith('.mpd') ||
+        pathname.includes('.ism/manifest') ||
+        resMime.includes('mpegurl') ||
+        resMime.includes('dash+xml') ||
+        resMime.includes('ms-sstr+xml');
+
+      const isInit =
+        /\.(mp4|m4s|cmfv|cmfa)$/i.test(pathname) &&
+        (/init|header|setup|_0\.m4s|seg_0\b/i.test(pathname) ||
+          (pathname.endsWith('.mp4') && (request.response?.content?.size || 0) < 64_000));
+
+      const isLicense =
+        /(widevine|playready|fairplay|clearkey|license|acquire|rightsmanager|getlicense|keydelivery|drmtoday|axdrm|pallycon|ezdrm|buydrm|vudrm|expressplay)/i.test(
+          urlLower
+        ) || request.request.method === 'POST';
+
+      if (isManifest || isInit || isLicense) {
+        request.getContent((content, encoding) => {
+          chrome.runtime.sendMessage({
+            type: 'enrich_from_devtools',
+            tabId,
+            url,
+            content: content || undefined,
+            encoding: encoding || undefined,
+            timings: request.timings,
+            time: request.time,
+            transferSize: (request.response as unknown as { _transferSize?: number })?._transferSize,
+            responseSize: request.response?.content?.size,
+            mimeType: request.response?.content?.mimeType,
+            status: request.response?.status,
+            statusText: request.response?.statusText,
+          });
         });
       }
+    };
+    chrome.devtools.network.onRequestFinished.addListener(reqFinishedListener);
 
-      let body = undefined;
-      if (evt.requestBody && evt.method === 'POST') {
-        try {
-          body = Uint8Array.from(atob(evt.requestBody), c => c.charCodeAt(0));
-        } catch {
-          body = evt.requestBody;
-        }
+    return () => {
+      port.onMessage.removeListener(portListener);
+      port.disconnect();
+      chrome.devtools.network.onNavigated.removeListener(navListener);
+      chrome.devtools.network.onRequestFinished.removeListener(reqFinishedListener);
+    };
+  }, []);
+
+  // Keyboard shortcuts
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const typing = target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT');
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setPaletteOpen((v) => !v);
+        return;
       }
+      if (e.key === 'Escape') {
+        setPaletteOpen(false);
+        setSettingsOpen(false);
+        return;
+      }
+      if (typing || paletteOpen || settingsOpen) return;
 
-      const res = await fetch(evt.url, { method: evt.method, headers, body, credentials: 'include' });
-      const text = await res.text();
-      setReplayData(prev => ({ ...prev, [evt.requestId]: text }));
-    } catch (err: any) {
-      setReplayData(prev => ({ ...prev, [evt.requestId]: `Error: ${err.message}` }));
+      if (e.key >= '1' && e.key <= '6') {
+        setActiveTab(TAB_ORDER[Number(e.key) - 1]);
+      } else if (e.code === 'Space') {
+        e.preventDefault();
+        setRecording((r) => !r);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [paletteOpen, settingsOpen]);
+
+  const handleClear = useCallback(() => {
+    setEvents([]);
+    setSelectedRequestId(null);
+    if (typeof chrome !== 'undefined' && chrome.runtime && chrome.devtools) {
+      chrome.runtime.sendMessage({ type: 'clear_history', tabId: chrome.devtools.inspectedWindow.tabId });
     }
+    showToast('Session cleared');
+  }, [showToast]);
+
+  const handleLoadSample = useCallback(() => {
+    setEvents(generateSampleSession());
+    setSelectedRequestId(null);
+    showToast('Loaded multi-DRM sample session');
+  }, [showToast]);
+
+  const handleMarkAsDrm = useCallback(
+    (requestId: string, drmSystem?: DRMSystemName, unmark?: boolean) => {
+      setEvents((prev) =>
+        prev.map((e) =>
+          e.requestId === requestId
+            ? {
+                ...e,
+                requestType: unmark ? 'drm_request_potential' : 'drm_request',
+                drmSystemHint: unmark ? undefined : drmSystem,
+                manualDrmOverride: !unmark,
+              }
+            : e
+        )
+      );
+      if (typeof chrome !== 'undefined' && chrome.runtime && chrome.devtools) {
+        chrome.runtime.sendMessage({
+          type: 'mark_as_drm',
+          requestId,
+          drmSystem,
+          unmark,
+          tabId: chrome.devtools.inspectedWindow.tabId,
+        });
+      }
+      showToast(unmark ? 'Removed DRM tag' : `Tagged as ${drmSystem || 'DRM'} license`);
+    },
+    [showToast]
+  );
+
+  const handleImportFile = useCallback(
+    (file: File) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        try {
+          const imported = importSessionData(String(reader.result || ''));
+          setEvents(imported);
+          setSelectedRequestId(null);
+          showToast(`Imported ${imported.length} events`);
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : 'Import failed', 'err');
+        }
+      };
+      reader.readAsText(file);
+    },
+    [showToast]
+  );
+
+  const handleSelectEvent = useCallback((requestId: string, tab: AppTab) => {
+    setSelectedRequestId(requestId);
+    setActiveTab(tab);
+  }, []);
+
+  // Live sidebar badges
+  const stats = useMemo(() => {
+    const manifests = events.filter(
+      (e) => e.requestType === 'hls_manifest' || e.requestType === 'dash_manifest' || e.requestType === 'ism_manifest'
+    );
+    const licenses = events.filter((e) => e.requestType === 'drm_request');
+    const psshSet = new Set<string>();
+    for (const m of manifests) {
+      if (m.parsedManifest && !isManifestError(m.parsedManifest)) {
+        m.parsedManifest.extractedPssh.forEach((p) => psshSet.add(p.psshBase64));
+      }
+    }
+    for (const e of events) e.initAnalysis?.psshBoxes.forEach((p) => psshSet.add(p.psshBase64));
+    const errors = events.filter((e) => e.failed || (e.statusCode !== undefined && e.statusCode >= 400)).length;
+    const health = computeDiagnostics(events);
+    return {
+      manifests: manifests.length,
+      pssh: psshSet.size,
+      licenses: licenses.length,
+      errors,
+      healthIssues: health.errorCount + health.warningCount,
+    };
+  }, [events]);
+
+  const isSampleMode = events.length > 0 && events.every((e) => e.isSample);
+
+  const navItems: { id: AppTab; label: string; icon: React.ReactNode; badge?: number; alert?: boolean }[] = [
+    { id: 'overview', label: 'Overview', icon: <LayoutDashboard size={17} />, badge: stats.healthIssues || undefined, alert: stats.healthIssues > 0 },
+    { id: 'streams', label: 'Streams', icon: <Activity size={17} />, badge: stats.manifests || undefined },
+    { id: 'drm', label: 'DRM & PSSH', icon: <Shield size={17} />, badge: stats.pssh || undefined },
+    { id: 'licenses', label: 'Licenses', icon: <KeyRound size={17} />, badge: stats.licenses || undefined },
+    { id: 'network', label: 'Network', icon: <Network size={17} />, badge: events.length || undefined, alert: stats.errors > 0 },
+    { id: 'toolkit', label: 'Dev Toolkit', icon: <Wrench size={17} /> },
+  ];
+
+  const pageMeta: Record<AppTab, { title: string; subtitle: string }> = {
+    overview: { title: 'Overview', subtitle: 'Stream health telemetry, automated DRM checks & diagnostics' },
+    streams: { title: 'Streams & Manifests', subtitle: 'Real segment throughput, ABR ladder & raw manifest explorer' },
+    drm: { title: 'DRM & PSSH Lab', subtitle: 'Widevine protobuf, PlayReady PRO/WRMHEADER, CENC boxes & generator' },
+    licenses: { title: 'Licenses & Auth Debugger', subtitle: 'Challenge/response decoder, JWT expiry, CORS audit & Replay Lab' },
+    network: { title: 'Network Inspector', subtitle: 'Searchable stream traffic, waterfall timing & cURL/fetch generator' },
+    toolkit: { title: 'Developer Toolkit', subtitle: 'Live EME/CDM matrix, HDCP check, Codec tester & KID converter' },
   };
 
   return (
-    <div className="bg-dark-800 rounded-xl border border-dark-700 overflow-hidden h-full flex flex-col">
-       <div className="overflow-y-auto flex-1">
-         <table className="w-full text-left text-sm">
-           <thead className="bg-dark-700 text-gray-400 sticky top-0 shadow-sm z-10">
-             <tr>
-               <th className="px-4 py-2">Timestamp</th>
-               <th className="px-4 py-2">Type</th>
-               <th className="px-4 py-2">Method</th>
-               <th className="px-4 py-2">Status</th>
-               <th className="px-4 py-2 w-1/2">URL</th>
-               <th className="px-4 py-2 text-right">Actions</th>
-             </tr>
-           </thead>
-           <tbody>
-             {events.slice().reverse().map((evt) => (
-               <React.Fragment key={evt.requestId}>
-                 <tr 
-                   className={`border-b border-dark-700 hover:bg-dark-700/50 transition-colors cursor-pointer ${expandedId === evt.requestId ? 'bg-dark-700/30' : ''}`}
-                   onClick={() => setExpandedId(expandedId === evt.requestId ? null : evt.requestId)}
-                 >
-                   <td className="px-4 py-2 text-gray-400 whitespace-nowrap">{new Date(evt.timestamp).toLocaleTimeString()}</td>
-                   <td className="px-4 py-2">
-                     <span className={`px-2 py-1 rounded text-xs whitespace-nowrap ${evt.requestType === 'drm_request_potential' ? 'bg-accent-500/20 text-accent-500' : 'bg-primary-500/20 text-primary-500'}`}>
-                       {evt.requestType}
-                     </span>
-                   </td>
-                   <td className="px-4 py-2">{evt.method}</td>
-                   <td className={`px-4 py-2 ${evt.statusCode >= 400 ? 'text-accent-500' : ''}`}>{evt.statusCode || 'N/A'}</td>
-                   <td className="px-4 py-2 truncate max-w-[300px]" title={evt.url}>{evt.url}</td>
-                   <td className="px-4 py-2 text-right">
-                     <button 
-                       onClick={(e) => { e.stopPropagation(); handleReplay(evt); setExpandedId(evt.requestId); }}
-                       className="text-[10px] bg-primary-600 hover:bg-primary-500 text-white px-2 py-1 rounded transition-colors mr-2"
-                     >
-                       Replay
-                     </button>
-                     <button 
-                       onClick={(e) => {
-                         e.stopPropagation();
-                         navigator.clipboard.writeText(JSON.stringify(evt, null, 2));
-                       }}
-                       className="text-[10px] bg-dark-700 hover:bg-dark-600 px-2 py-1 rounded transition-colors"
-                     >
-                       Copy
-                     </button>
-                   </td>
-                 </tr>
-                 {expandedId === evt.requestId && (
-                   <tr className="bg-dark-900 border-b border-dark-700">
-                     <td colSpan={6} className="p-4">
-                       <div className="grid grid-cols-2 gap-4">
-                         <div>
-                           <h4 className="text-xs text-gray-400 font-medium mb-2">Request Headers</h4>
-                           <div className="bg-dark-800 p-2 rounded text-xs overflow-x-auto max-h-40 overflow-y-auto border border-dark-700">
-                             {evt.requestHeaders?.map((h: any, i: number) => <div key={i}><span className="text-primary-500">{h.name}:</span> {h.value}</div>)}
-                             {!evt.requestHeaders?.length && <span className="text-gray-500">No headers captured</span>}
-                           </div>
-                         </div>
-                         <div>
-                           <h4 className="text-xs text-gray-400 font-medium mb-2">Response Headers</h4>
-                           <div className="bg-dark-800 p-2 rounded text-xs overflow-x-auto max-h-40 overflow-y-auto border border-dark-700">
-                             {evt.responseHeaders?.map((h: any, i: number) => <div key={i}><span className="text-primary-500">{h.name}:</span> {h.value}</div>)}
-                             {!evt.responseHeaders?.length && <span className="text-gray-500">No headers captured</span>}
-                           </div>
-                         </div>
-                         {evt.requestBody && (
-                           <div className="col-span-2">
-                             <h4 className="text-xs text-gray-400 font-medium mb-2">Request Body (Base64)</h4>
-                             <div className="bg-dark-800 p-2 rounded text-xs overflow-x-auto break-all border border-dark-700 text-gray-300">
-                               {evt.requestBody}
-                             </div>
-                           </div>
-                         )}
-                         {replayData[evt.requestId] && (
-                           <div className="col-span-2 mt-2">
-                             <div className="flex justify-between items-center mb-2">
-                               <h4 className="text-xs text-accent-500 font-medium">Replay Response Payload</h4>
-                               <button onClick={() => setReplayData(prev => { const n = {...prev}; delete n[evt.requestId]; return n; })} className="text-[10px] text-gray-400 hover:text-white">Clear</button>
-                             </div>
-                             <div className="bg-dark-800 p-2 rounded text-xs overflow-x-auto max-h-60 overflow-y-auto border border-accent-500/30 text-gray-300 whitespace-pre-wrap">
-                               {replayData[evt.requestId]}
-                             </div>
-                           </div>
-                         )}
-                       </div>
-                     </td>
-                   </tr>
-                 )}
-               </React.Fragment>
-             ))}
-             {events.length === 0 && (
-               <tr><td colSpan={6} className="px-4 py-8 text-center text-gray-500">No requests intercepted yet.</td></tr>
-             )}
-           </tbody>
-         </table>
-       </div>
-    </div>
-  );
-}
-
-function DashboardTab({ activeStreams, drmRequests, events, segmentErrors, totalSegments }: { activeStreams: number, drmRequests: number, events: any[], segmentErrors: number, totalSegments: number }) {
-  const latestManifest = [...events].reverse().find(e => e.requestType === 'hls_manifest' || e.requestType === 'dash_manifest');
-  const healthScore = totalSegments === 0 ? 100 : Math.max(0, 100 - (segmentErrors / totalSegments) * 100);
-
-  return (
-    <div className="grid grid-cols-12 gap-6 h-full pb-20">
-      {/* Overview Cards */}
-      <div className="col-span-12 grid grid-cols-2 lg:grid-cols-4 gap-4">
-        <StatCard title="Active Streams" value={activeStreams.toString()} />
-        <StatCard title="Segments Loaded" value={totalSegments.toString()} />
-        <StatCard title="DRM Requests" value={drmRequests.toString()} />
-        <StatCard title="Segment Errors" value={segmentErrors.toString()} alert={segmentErrors > 0} />
-      </div>
-      
-      {/* Main Charts Area */}
-      <div className="col-span-12 lg:col-span-8 bg-dark-800 border border-dark-700 rounded-xl p-4 min-h-[300px]">
-        <h3 className="text-sm text-gray-400 font-medium mb-4">Stream Health Score</h3>
-        <div className="w-full h-full flex flex-col items-center justify-center pt-8 pb-12">
-          <div className="relative flex items-center justify-center w-48 h-48 rounded-full border-8 border-dark-700">
-            <div className={`absolute inset-0 rounded-full border-8 ${healthScore > 90 ? 'border-green-500' : healthScore > 70 ? 'border-yellow-500' : 'border-accent-500'}`} style={{ clipPath: 'polygon(0 0, 100% 0, 100% 50%, 0 50%)' }}></div>
-            <div className="text-center">
-              <div className={`text-4xl font-bold ${healthScore > 90 ? 'text-green-500' : healthScore > 70 ? 'text-yellow-500' : 'text-accent-500'}`}>{healthScore.toFixed(0)}%</div>
-              <div className="text-xs text-gray-400 mt-1">Health</div>
-            </div>
+    <div className="flex h-screen w-screen overflow-hidden bg-obsidian-950 text-slate-200 sp-grid-bg">
+      {/* Sidebar */}
+      <aside
+        className={`shrink-0 flex flex-col border-r border-slate-800/80 bg-obsidian-900/90 backdrop-blur transition-all duration-200 ${
+          settings.sidebarCollapsed ? 'w-16' : 'w-52'
+        }`}
+      >
+        <div className="h-14 px-3.5 flex items-center justify-between border-b border-slate-800/80">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <img src={logoPath} alt="StreamProbe" className="w-7 h-7 rounded-lg shrink-0" />
+            {!settings.sidebarCollapsed && (
+              <div className="min-w-0">
+                <div className="text-sm font-bold tracking-tight bg-gradient-to-r from-cyan-300 to-sky-400 bg-clip-text text-transparent">
+                  StreamProbe
+                </div>
+                <div className="text-[9px] uppercase tracking-widest text-slate-500 font-mono">v2.0 DevTools</div>
+              </div>
+            )}
           </div>
+          <button
+            onClick={() => updateSettings({ sidebarCollapsed: !settings.sidebarCollapsed })}
+            title={settings.sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+            className="p-1 rounded-md text-slate-500 hover:text-white hover:bg-white/[0.06] cursor-pointer hidden md:inline-flex"
+          >
+            {settings.sidebarCollapsed ? <PanelLeftOpen size={14} /> : <PanelLeftClose size={14} />}
+          </button>
         </div>
-      </div>
-      
-      <div className="col-span-12 lg:col-span-4 bg-dark-800 border border-dark-700 rounded-xl p-4 min-h-[300px]">
-        <h3 className="text-sm text-gray-400 font-medium mb-4">Stream Properties</h3>
-        {latestManifest ? (
-          <div className="text-sm text-gray-300 break-words">
-            <p><strong className="text-white">Type:</strong> {latestManifest.requestType === 'hls_manifest' ? 'HLS' : 'DASH'}</p>
-            <p className="mt-2"><strong className="text-white">Manifest URL:</strong></p>
-            <p className="bg-dark-900 p-2 rounded mt-1 text-[10px] border border-dark-700 text-gray-400">{latestManifest.url}</p>
-            
-            {latestManifest.parsedManifest?.isLive !== undefined && (
-              <p className="mt-4"><strong className="text-white">Live:</strong> {latestManifest.parsedManifest.isLive ? 'Yes' : 'VOD'}</p>
+
+        <nav className="flex-1 p-2.5 space-y-1 overflow-y-auto">
+          {navItems.map((item) => {
+            const active = activeTab === item.id;
+            return (
+              <button
+                key={item.id}
+                onClick={() => setActiveTab(item.id)}
+                title={item.label}
+                className={`relative w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-xs font-medium transition-all cursor-pointer ${
+                  active
+                    ? 'bg-cyan-500/12 text-cyan-200 border border-cyan-500/30 shadow-[0_0_20px_rgba(34,211,238,0.1)]'
+                    : 'text-slate-400 border border-transparent hover:text-white hover:bg-white/[0.04]'
+                } ${settings.sidebarCollapsed ? 'justify-center' : ''}`}
+              >
+                <span className={active ? 'text-cyan-400' : 'text-slate-400'}>{item.icon}</span>
+                {!settings.sidebarCollapsed && <span className="flex-1 text-left truncate">{item.label}</span>}
+                {!settings.sidebarCollapsed && item.badge !== undefined && (
+                  <span
+                    className={`text-[10px] font-mono px-1.5 py-0.2 rounded-full ${
+                      item.alert
+                        ? 'bg-rose-500/20 text-rose-300 border border-rose-500/30'
+                        : active
+                        ? 'bg-cyan-400/20 text-cyan-200'
+                        : 'bg-slate-800 text-slate-400'
+                    }`}
+                  >
+                    {item.badge}
+                  </span>
+                )}
+                {settings.sidebarCollapsed && item.alert && (
+                  <span className="absolute top-1.5 right-1.5 w-1.5 h-1.5 rounded-full bg-rose-400" />
+                )}
+              </button>
+            );
+          })}
+        </nav>
+
+        <div className="p-2.5 border-t border-slate-800/80 space-y-1">
+          <button
+            onClick={() => setSettingsOpen(true)}
+            title="Settings"
+            className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-xs font-medium text-slate-400 hover:text-white hover:bg-white/[0.04] cursor-pointer ${
+              settings.sidebarCollapsed ? 'justify-center' : ''
+            }`}
+          >
+            <Settings size={16} />
+            {!settings.sidebarCollapsed && <span>Settings</span>}
+          </button>
+          <a
+            href="https://github.com/SnehKr/streamprobe-extension"
+            target="_blank"
+            rel="noreferrer"
+            title="Sneh Kr — github.com/SnehKr/streamprobe-extension"
+            className={`w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-xl text-[11px] text-slate-500 hover:text-cyan-300 hover:bg-white/[0.03] transition-colors ${
+              settings.sidebarCollapsed ? 'justify-center' : ''
+            }`}
+          >
+            <ExternalLink size={14} className="shrink-0" />
+            {!settings.sidebarCollapsed && (
+              <span className="truncate">by <span className="text-slate-300 font-medium">Sneh Kr</span> · GitHub</span>
             )}
-            {latestManifest.parsedManifest?.targetDuration && (
-              <p className="mt-2"><strong className="text-white">Target Duration:</strong> {latestManifest.parsedManifest.targetDuration}s</p>
-            )}
+          </a>
+        </div>
+      </aside>
+
+      {/* Main Column */}
+      <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
+        {/* Top Command Bar */}
+        <header className="h-14 shrink-0 px-5 border-b border-slate-800/80 bg-obsidian-900/75 backdrop-blur flex items-center justify-between gap-3">
+          <div className="min-w-0">
+            <h1 className="text-sm font-bold text-white truncate">{pageMeta[activeTab].title}</h1>
+            <p className="text-[11px] text-slate-400 truncate hidden sm:block">{pageMeta[activeTab].subtitle}</p>
           </div>
-        ) : (
-          <div className="w-full h-full flex items-center justify-center text-dark-600 border border-dashed border-dark-600 rounded-lg">
-            No active stream detected
+
+          <div className="flex items-center gap-2 shrink-0">
+            {/* Quick Search / Command Palette Trigger */}
+            <button
+              onClick={() => setPaletteOpen(true)}
+              className="inline-flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-obsidian-950/90 border border-slate-700/70 text-[11px] text-slate-400 hover:text-white hover:border-slate-500 cursor-pointer"
+            >
+              <Search size={12} className="text-cyan-400" />
+              <span className="hidden md:inline">Quick Jump</span>
+              <kbd className="text-[9px] font-mono px-1 py-0.2 rounded bg-obsidian-800 border border-slate-700 text-slate-400 hidden lg:inline">
+                Ctrl K
+              </kbd>
+            </button>
+
+            {/* Preserve Log Toggle */}
+            <button
+              onClick={() => updateSettings({ preserveLog: !settings.preserveLog })}
+              title="Keep logs across page navigations"
+              className={`hidden md:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-[11px] font-medium cursor-pointer transition-colors ${
+                settings.preserveLog
+                  ? 'bg-amber-500/15 text-amber-300 border-amber-500/35'
+                  : 'bg-obsidian-800 text-slate-400 border-slate-700/60 hover:text-white'
+              }`}
+            >
+              <Lock size={11} />
+              <span>Preserve</span>
+            </button>
+
+            {/* Record / Pause */}
+            <button
+              onClick={() => setRecording((r) => !r)}
+              title={recording ? 'Pause capture (Space)' : 'Resume capture (Space)'}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-[11px] font-medium cursor-pointer transition-colors ${
+                recording
+                  ? 'bg-emerald-500/12 text-emerald-300 border-emerald-500/30'
+                  : 'bg-slate-800 text-slate-300 border-slate-700 hover:text-white'
+              }`}
+            >
+              {recording ? (
+                <>
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                  <Pause size={11} />
+                  <span className="hidden sm:inline">Live</span>
+                </>
+              ) : (
+                <>
+                  <Play size={11} />
+                  <span className="hidden sm:inline">Paused</span>
+                </>
+              )}
+            </button>
+
+            <ExportMenu
+              hasEvents={events.length > 0}
+              onExportJSON={() => {
+                triggerDownload(`streamprobe-full-${Date.now()}.json`, exportAsJSON(events, false));
+                showToast('Exported full JSON');
+              }}
+              onExportRedactedJSON={() => {
+                triggerDownload(`streamprobe-redacted-${Date.now()}.json`, exportAsJSON(events, true));
+                showToast('Exported redacted JSON');
+              }}
+              onExportHAR={() => {
+                triggerDownload(`streamprobe-${Date.now()}.har`, exportAsHAR(events, settings.redactSensitiveExports), 'application/json');
+                showToast('Exported HAR 1.2');
+              }}
+              onImportFile={handleImportFile}
+              onLoadSample={handleLoadSample}
+            />
+
+            <button
+              onClick={handleClear}
+              title="Clear session"
+              className="p-1.5 rounded-lg bg-obsidian-800 hover:bg-rose-500/15 border border-slate-700/60 hover:border-rose-500/35 text-slate-400 hover:text-rose-300 cursor-pointer transition-colors"
+            >
+              <Trash2 size={14} />
+            </button>
+          </div>
+        </header>
+
+        {/* Demo Banner */}
+        {isSampleMode && (
+          <div className="px-5 py-1.5 bg-violet-500/12 border-b border-violet-500/25 flex items-center justify-between gap-2 text-[11px] text-violet-200">
+            <span className="inline-flex items-center gap-1.5">
+              <Sparkles size={12} className="text-violet-300" />
+              Viewing sample multi-DRM session data (Widevine, PlayReady SOAP Fault, ClearKey JWK, JWT &amp; ABR ladder).
+            </span>
+            <button onClick={handleClear} className="text-[11px] font-semibold underline hover:text-white cursor-pointer">
+              Clear Demo
+            </button>
           </div>
         )}
-      </div>
-    </div>
-  );
-}
 
-function StatCard({ title, value, alert = false }: { title: string, value: string | number, alert?: boolean }) {
-  return (
-    <div className={`bg-dark-800 border rounded-xl p-4 ${alert ? 'border-accent-500/30' : 'border-dark-700'}`}>
-      <h4 className="text-xs text-gray-400 mb-1">{title}</h4>
-      <div className={`text-2xl font-mono ${alert ? 'text-accent-500' : 'text-white'}`}>{value}</div>
+        {/* Scrollable Content */}
+        <main className="flex-1 overflow-y-auto p-5">
+          <div className="max-w-[1600px] mx-auto">
+            <AnimatePresence mode="wait">
+              <motion.div
+                key={activeTab}
+                initial={{ opacity: 0, y: 6 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -4 }}
+                transition={{ duration: 0.16, ease: 'easeOut' }}
+              >
+                {activeTab === 'overview' && (
+                  <OverviewTab
+                    events={events}
+                    onNavigate={setActiveTab}
+                    onSelectEvent={handleSelectEvent}
+                    onLoadSample={handleLoadSample}
+                  />
+                )}
+                {activeTab === 'streams' && (
+                  <StreamsTab
+                    events={events}
+                    selectedRequestId={selectedRequestId}
+                    onSelectRequestId={setSelectedRequestId}
+                  />
+                )}
+                {activeTab === 'drm' && <DRMTab events={events} />}
+                {activeTab === 'licenses' && (
+                  <LicensesTab
+                    events={events}
+                    selectedRequestId={selectedRequestId}
+                    onSelectRequestId={setSelectedRequestId}
+                    redactByDefault={settings.redactSensitiveExports}
+                    onMarkAsDrm={handleMarkAsDrm}
+                  />
+                )}
+                {activeTab === 'network' && (
+                  <NetworkTab
+                    events={events}
+                    selectedRequestId={selectedRequestId}
+                    onSelectRequestId={setSelectedRequestId}
+                    redactByDefault={settings.redactSensitiveExports}
+                    onMarkAsDrm={handleMarkAsDrm}
+                  />
+                )}
+                {activeTab === 'toolkit' && <ToolkitTab />}
+              </motion.div>
+            </AnimatePresence>
+          </div>
+        </main>
+      </div>
+
+      {/* Modals & Toast */}
+      {paletteOpen && (
+        <CommandPalette
+          open={paletteOpen}
+          onClose={() => setPaletteOpen(false)}
+          events={events}
+          onNavigate={setActiveTab}
+          onSelectEvent={handleSelectEvent}
+          onLoadSample={handleLoadSample}
+          onClear={handleClear}
+          onExportJson={() => triggerDownload(`streamprobe-${Date.now()}.json`, exportAsJSON(events, settings.redactSensitiveExports))}
+        />
+      )}
+
+      <SettingsModal
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        settings={settings}
+        onChange={updateSettings}
+        eventCount={events.length}
+        onLoadSample={handleLoadSample}
+        onClearAll={handleClear}
+      />
+
+      <AnimatePresence>
+        {toast && (
+          <motion.div
+            initial={{ opacity: 0, y: 16 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: 12 }}
+            className={`fixed bottom-5 right-5 z-50 inline-flex items-center gap-2 px-3.5 py-2 rounded-xl border shadow-2xl text-xs font-medium ${
+              toast.kind === 'err'
+                ? 'bg-rose-950/95 border-rose-500/40 text-rose-200'
+                : 'bg-obsidian-800/95 border-cyan-500/35 text-cyan-100'
+            }`}
+          >
+            {toast.kind === 'err' ? <XCircle size={14} className="text-rose-400" /> : <CheckCircle2 size={14} className="text-cyan-400" />}
+            {toast.msg}
+          </motion.div>
+        )}
+      </AnimatePresence>
     </div>
   );
 }
